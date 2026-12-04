@@ -1,0 +1,23 @@
+# Build & ROS 2 artifacts
+build/
+install/
+log/
+__pycache__/
+*.pyc
+*.o
+*.so
+
+# Backups, temporary renders, and personal notes
+backup_*/
+review_render/
+calibration_review.txt
+*.docx
+
+# Large binaries / archives
+*.tgz
+*.tar.gz
+*.onnx
+*.bin
+*.mp4
+*.bag
+*.db3
