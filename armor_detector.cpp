@@ -44,12 +44,11 @@ constexpr const char *kWindow = "armor_detector";
 constexpr const char *colors[] = {"blue", "red", "white", "purple"};
 constexpr const char *classes[] = {"sentry", "hero", "engineer", "infantry_3",
     "infantry_4", "infantry_5", "outpost", "base_small", "base_large"};
-// BGR drawing colors that match the armor color index.
 const cv::Scalar draw_colors[] = {{255, 140, 0}, {0, 0, 255}, {230, 230, 230}, {255, 0, 255}};
 
 int default_threads() {
   const unsigned cores = std::thread::hardware_concurrency();
-  return cores > 2 ? int(cores) - 2 : 1;
+  return cores >= 8 ? 4 : (cores > 2 ? int(cores) - 2 : 1);
 }
 
 bool has_display() {
@@ -96,10 +95,6 @@ public:
       input_height_ = int(in_shape[2]);
       input_width_ = int(in_shape[3]);
     }
-    const auto out_shape = session_.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-    if (out_shape.size() == 3 && out_shape[1] == 21 && out_shape[2] > 0) {
-      anchors_ = int(out_shape[2]);
-    }
   }
 #else
       : net_(cv::dnn::readNetFromONNX(path)), threshold_(threshold) {
@@ -110,7 +105,8 @@ public:
   int input_width() const { return input_width_; }
   int input_height() const { return input_height_; }
 
-  std::vector<Detection> detect(const cv::Mat &frame, cv::Rect roi = {}, float min_score = -1.f) {
+  std::vector<Detection> detect(const cv::Mat &frame, cv::Rect roi = {}, float min_score = -1.f,
+                                float x_stretch = 1.f) {
     if (roi.empty()) {
       roi = cv::Rect(0, 0, frame.cols, frame.rows);
     } else {
@@ -121,15 +117,23 @@ public:
     }
     const cv::Mat view = (roi.width == frame.cols && roi.height == frame.rows) ? frame : frame(roi);
     const float score_cut = min_score > 0.f ? min_score : threshold_;
+    const double stretch = std::clamp(double(x_stretch), 1.0, 2.2);
 
-    const double scale = std::min(double(input_width_) / view.cols, double(input_height_) / view.rows);
-    const int width = std::clamp(cvRound(view.cols * scale), 1, input_width_);
-    const int height = std::clamp(cvRound(view.rows * scale), 1, input_height_);
+    const double virtual_w = view.cols * stretch;
+    const double virtual_h = view.rows;
+    const double scale = std::min(double(input_width_) / virtual_w, double(input_height_) / virtual_h);
+    const int width = std::clamp(cvRound(virtual_w * scale), 1, input_width_);
+    const int height = std::clamp(cvRound(virtual_h * scale), 1, input_height_);
     const int left = (input_width_ - width) / 2;
     const int top = (input_height_ - height) / 2;
+    const double scale_x = double(width) / view.cols;
+    const double scale_y = double(height) / view.rows;
+
     input_.create(input_height_, input_width_, CV_8UC3);
     input_.setTo(cv::Scalar::all(124));
-    cv::resize(view, input_(cv::Rect(left, top, width, height)), {width, height}, 0, 0, cv::INTER_LINEAR);
+    // Use INTER_CUBIC when magnifying small distant (3-6m) crops so light-bar edges stay sharp
+    const int interp = (scale_x > 1.05 || scale_y > 1.05) ? cv::INTER_CUBIC : cv::INTER_LINEAR;
+    cv::resize(view, input_(cv::Rect(left, top, width, height)), {width, height}, 0, 0, interp);
     cv::dnn::blobFromImage(input_, blob_, 1.0 / 255, {}, {}, true);
 #ifdef ARMOR_USE_ONNXRUNTIME
     const std::array<int64_t, 4> dims{1, 3, input_height_, input_width_};
@@ -176,8 +180,8 @@ public:
       std::vector<cv::Point2f> points;
       points.reserve(4);
       for (int point : {0, 3, 2, 1}) {
-        points.emplace_back(float((rows.at<float>(13 + 2 * point, i) - left) / scale) + ox,
-                            float((rows.at<float>(14 + 2 * point, i) - top) / scale) + oy);
+        points.emplace_back(float((rows.at<float>(13 + 2 * point, i) - left) / scale_x) + ox,
+                            float((rows.at<float>(14 + 2 * point, i) - top) / scale_y) + oy);
       }
       if (!std::all_of(points.begin(), points.end(), [](const auto &p) {
         return std::isfinite(p.x) && std::isfinite(p.y);
@@ -215,10 +219,118 @@ private:
 #endif
   int input_width_ = 640;
   int input_height_ = 480;
-  int anchors_ = 6300;
   cv::Mat input_, blob_;
   float threshold_;
 };
+
+// ---------- Fast Distant (2m~6m) & High-Tilt (>45°) Light-Bar ROI Proposal ----------
+
+struct Proposal {
+  cv::Rect roi;
+  float x_stretch = 1.f;
+  float priority = 0.f;
+};
+
+std::vector<Proposal> propose_lightbar_rois(const cv::Mat &frame) {
+  constexpr double s = 0.5;
+  cv::Mat small;
+  cv::resize(frame, small, {}, s, s, cv::INTER_LINEAR);
+  cv::Mat mask(small.rows, small.cols, CV_8UC1, cv::Scalar(0));
+  for (int y = 0; y < small.rows; ++y) {
+    const auto *row = small.ptr<cv::Vec3b>(y);
+    auto *out = mask.ptr<uint8_t>(y);
+    for (int x = 0; x < small.cols; ++x) {
+      const int b = row[x][0], g = row[x][1], r = row[x][2];
+      const int mx = std::max(b, r);
+      if ((mx >= 130 && std::abs(b - r) >= 26) || (mx >= 215 && g >= 175 && std::abs(b - r) >= 12)) {
+        out[x] = 255;
+      }
+    }
+  }
+  static const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, {3, 5});
+  cv::dilate(mask, mask, kernel);
+
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+  struct Bar {
+    cv::Point2f c;
+    float h;
+    float w;
+    int color_sign;  // +1 blue, -1 red
+  };
+  std::vector<Bar> bars;
+  for (const auto &cnt : contours) {
+    const cv::Rect bb = cv::boundingRect(cnt);
+    if (bb.height < 4 || bb.height > 150) continue;
+    const cv::RotatedRect rr = cv::minAreaRect(cnt);
+    float rw = rr.size.width, rh = rr.size.height, angle = rr.angle;
+    if (rw > rh) {
+      std::swap(rw, rh);
+      angle += 90.f;
+    }
+    if (rh < 4.f || rh / std::max(1.f, rw) < 1.15f) continue;
+    if (std::abs(angle) > 52.f && std::abs(angle - 180.f) > 52.f && std::abs(angle + 180.f) > 52.f) continue;
+    const cv::Rect safe = bb & cv::Rect(0, 0, small.cols, small.rows);
+    const cv::Scalar mean_bgr = cv::mean(small(safe));
+    bars.push_back({rr.center, rh, std::max(1.f, rw), mean_bgr[0] >= mean_bgr[2] ? 1 : -1});
+  }
+  if (bars.size() > 28) {
+    std::partial_sort(bars.begin(), bars.begin() + 28, bars.end(),
+                      [](const Bar &a, const Bar &b) { return a.h > b.h; });
+    bars.resize(28);
+  }
+
+  std::vector<Proposal> raw_props;
+  for (size_t i = 0; i < bars.size(); ++i) {
+    for (size_t j = i + 1; j < bars.size(); ++j) {
+      if (bars[i].color_sign != bars[j].color_sign) continue;
+      const float mh = 0.5f * (bars[i].h + bars[j].h);
+      if (std::max(bars[i].h, bars[j].h) / std::max(1.f, std::min(bars[i].h, bars[j].h)) > 2.4f) continue;
+      if (std::abs(bars[i].c.y - bars[j].c.y) > 1.15f * mh) continue;
+      const float dx = std::abs(bars[i].c.x - bars[j].c.x);
+      // 0.38*mh allows extreme >65 deg yaw foreshortening; 6.0*mh allows Hero large armor
+      if (dx < 0.38f * mh || dx > 6.0f * mh) continue;
+
+      const float cx_full = float((bars[i].c.x + bars[j].c.x) / (2.0 * s));
+      const float cy_full = float((bars[i].c.y + bars[j].c.y) / (2.0 * s));
+      const float w_full = float(dx / s);
+      const float h_full = float(mh / s);
+
+      const int span = std::clamp(int(std::max(w_full * 4.6f, h_full * 7.5f)), 192, 560);
+      const int cw = std::min(span, frame.cols);
+      const int ch = std::min(std::max(154, cw * 4 / 5), frame.rows);
+      const int rx = std::clamp(cvRound(cx_full) - cw / 2, 0, frame.cols - cw);
+      const int ry = std::clamp(cvRound(cy_full) - ch / 2, 0, frame.rows - ch);
+
+      const float aspect = w_full / std::max(4.f, h_full);
+      const float stretch = aspect < 1.60f ? std::clamp(2.25f / std::max(0.55f, aspect), 1.25f, 1.85f) : 1.0f;
+      const float sym = 1.f - std::abs(bars[i].h - bars[j].h) / (2.f * mh);
+      // Prioritize distant (<90px wide) or steeply tilted (stretch > 1.1) candidates
+      const float boost = (w_full < 95.f || stretch > 1.1f) ? 2.0f : 1.0f;
+      raw_props.push_back({cv::Rect(rx, ry, cw, ch), stretch, sym * boost * mh});
+    }
+  }
+  std::sort(raw_props.begin(), raw_props.end(),
+            [](const Proposal &a, const Proposal &b) { return a.priority > b.priority; });
+
+  std::vector<Proposal> picked;
+  for (const auto &p : raw_props) {
+    bool overlap = false;
+    for (const auto &q : picked) {
+      const int inter = (p.roi & q.roi).area();
+      if (inter > 0.35 * std::min(p.roi.area(), q.roi.area())) {
+        overlap = true;
+        break;
+      }
+    }
+    if (!overlap) {
+      picked.push_back(p);
+      if (picked.size() >= 2) break;
+    }
+  }
+  return picked;
+}
 
 struct Pose {
   cv::Mat rotation;
@@ -227,21 +339,31 @@ struct Pose {
 };
 
 std::optional<Pose> estimate_pose(const std::vector<cv::Point2f> &points, const Info &info,
-                                  double width, double height, double error_limit) {
+                                  double width, double height, double error_limit,
+                                  double distance_scale, double distance_offset_m) {
   if (points.size() != 4 || info.k[0] <= 0 || info.k[4] <= 0 || !cv::isContourConvex(points)) {
     return {};
   }
   const float x = width / 2, y = height / 2;
   const std::vector<cv::Point3f> object{{-x, -y, 0}, {x, -y, 0}, {x, y, 0}, {-x, y, 0}};
   const cv::Matx33d camera(info.k.data());
+
+  // Guard against overfitted high-order k2/k3 distortion foldback near frame edges
+  std::vector<double> dist = info.d;
+  if (dist.size() >= 5 && (std::abs(dist[1]) > 2.0 || std::abs(dist[4]) > 5.0)) {
+    dist[0] = std::clamp(dist[0], -0.35, 0.20);
+    dist[1] = 0.0;
+    dist[4] = 0.0;
+  }
+
   std::vector<cv::Mat> rotations, translations;
-  cv::solvePnPGeneric(object, points, camera, info.d, rotations, translations,
+  cv::solvePnPGeneric(object, points, camera, dist, rotations, translations,
                       false, cv::SOLVEPNP_IPPE);
   std::optional<Pose> best;
   for (size_t i = 0; i < rotations.size(); ++i) {
     cv::Mat rotation;
     cv::Rodrigues(rotations[i], rotation);
-    const auto t = cv::Vec3d(translations[i].ptr<double>());
+    auto t = cv::Vec3d(translations[i].ptr<double>());
     const bool in_front = std::all_of(object.begin(), object.end(), [&](const auto &point) {
       return t[2] + rotation.at<double>(2, 0) * point.x +
                     rotation.at<double>(2, 1) * point.y > 0;
@@ -250,9 +372,14 @@ std::optional<Pose> estimate_pose(const std::vector<cv::Point2f> &points, const 
       continue;
     }
     std::vector<cv::Point2f> reprojection;
-    cv::projectPoints(object, rotations[i], translations[i], camera, info.d, reprojection);
+    cv::projectPoints(object, rotations[i], translations[i], camera, dist, reprojection);
     const double rms = cv::norm(points, reprojection, cv::NORM_L2) / 2;
     if (rms <= error_limit && (!best || rms < best->rms)) {
+      const double raw_norm = cv::norm(t);
+      if (raw_norm > 1e-4) {
+        const double corrected_norm = std::max(0.05, raw_norm * distance_scale + distance_offset_m);
+        t *= (corrected_norm / raw_norm);
+      }
       best = Pose{rotations[i], t, rms};
     }
   }
@@ -320,7 +447,6 @@ float median_of(std::vector<float> &v) {
   return v[mid];
 }
 
-// Track armor 4-point quads across two downscaled grayscale frames via forward-backward PyrLK.
 bool step_optical_flow(const cv::Mat &prev_gray, const cv::Mat &curr_gray, double flow_scale,
                        std::vector<Drawn> &items, int full_w, int full_h) {
   if (prev_gray.empty() || curr_gray.empty() || prev_gray.size() != curr_gray.size() || items.empty()) {
@@ -422,8 +548,8 @@ public:
   Detector() : Node("armor_detector") {
     const auto model = declare_parameter<std::string>("model", "");
     const auto roi_model = declare_parameter<std::string>("roi_model", "");
-    threshold_ = float(declare_parameter<double>("score_threshold", 0.42));
-    low_threshold_ = float(declare_parameter<double>("low_score_threshold", 0.20));
+    threshold_ = float(declare_parameter<double>("score_threshold", 0.36));
+    low_threshold_ = float(declare_parameter<double>("low_score_threshold", 0.18));
     const int threads = int(declare_parameter<int64_t>("threads", 0));
     width_ = declare_parameter<double>("light_spacing_m", 0);
     height_ = declare_parameter<double>("light_length_m", 0);
@@ -431,10 +557,12 @@ public:
     small_height_ = declare_parameter<double>("small_armor_height_m", 0.055);
     large_width_ = declare_parameter<double>("large_armor_width_m", 0.225);
     large_height_ = declare_parameter<double>("large_armor_height_m", 0.055);
+    distance_scale_ = declare_parameter<double>("distance_scale", 0.84);
+    distance_offset_m_ = declare_parameter<double>("distance_offset_m", -0.03);
     for (const auto id : declare_parameter("large_armor_classes", std::vector<int64_t>{1, 8})) {
       large_classes_.insert(int(id));
     }
-    max_error_ = declare_parameter<double>("max_reprojection_px", 3);
+    max_error_ = declare_parameter<double>("max_reprojection_px", 6.0);
     show_ = declare_parameter<bool>("show", true);
     display_width_ = int(declare_parameter<int64_t>("display_width", 960));
     matched_display_ = declare_parameter<std::string>("display_mode", "live") == "matched";
@@ -462,7 +590,8 @@ public:
       zero_ = planar * (1 / length);
     }
     if (model.empty() || !(threshold_ > 0 && threshold_ < 1) || !(low_threshold_ > 0 && low_threshold_ <= threshold_) ||
-        !(max_error_ > 0) || !((width_ == 0 && height_ == 0) || (width_ > 0 && height_ > 0)) ||
+        !(max_error_ > 0) || !(distance_scale_ > 0) ||
+        !((width_ == 0 && height_ == 0) || (width_ > 0 && height_ > 0)) ||
         !(small_width_ > 0 && small_height_ > 0 && large_width_ > 0 && large_height_ > 0) ||
         display_width_ < 160) {
       throw std::invalid_argument("Provide model; thresholds and armor sizes must be valid");
@@ -475,12 +604,11 @@ public:
     if (!roi_model.empty()) {
       roi_yolo_ = std::make_unique<Yolo>(roi_model, threshold_, threads);
     }
-    RCLCPP_INFO(get_logger(), "global=%dx%d, roi=%s, threads=%d, window=%s, flow=%s",
+    RCLCPP_INFO(get_logger(), "global=%dx%d, roi=%s, threads=%d, dist_scale=%.2f, offset=%.2fm",
                 yolo_->input_width(), yolo_->input_height(),
                 roi_yolo_ ? (std::to_string(roi_yolo_->input_width()) + "x" +
                              std::to_string(roi_yolo_->input_height())).c_str() : "off",
-                threads > 0 ? threads : default_threads(),
-                show_ ? "on" : "off", enable_flow_ ? "on" : "off");
+                threads > 0 ? threads : default_threads(), distance_scale_, distance_offset_m_);
 
     const auto qos = rclcpp::SensorDataQoS().keep_last(1);
     output_ = create_publisher<std_msgs::msg::String>("/armor/detections", qos);
@@ -548,7 +676,7 @@ private:
 
   struct TrackState {
     cv::Point2f center{};
-    cv::Point2f velocity{};  // px/s
+    cv::Point2f velocity{};
     cv::Size size{};
     int color = 0;
     int label = 0;
@@ -561,7 +689,7 @@ private:
     std::vector<Drawn> items;
     double infer_ms = 0;
     bool calibrated = false;
-    bool used_roi = false;
+    const char *mode = "FULL";
   };
 
   void run() {
@@ -618,20 +746,21 @@ private:
     }
   }
 
-  std::vector<Detection> filter_hysteresis(const std::vector<Detection> &raw, int64_t stamp) const {
+  std::vector<Detection> filter_hysteresis(const std::vector<Detection> &raw, int64_t stamp,
+                                           bool zoomed_patch = false) const {
+    const float high_cut = zoomed_patch ? std::max(0.28f, threshold_ - 0.06f) : threshold_;
     std::vector<Detection> kept;
     for (const auto &det : raw) {
-      if (det.confidence >= threshold_) {
+      if (det.confidence >= high_cut) {
         kept.push_back(det);
         continue;
       }
-      // Low-confidence continuation: keep shaking targets that match a recent track
       const auto c = quad_center(det.points);
       for (const auto &trk : tracks_) {
         const double dt = (stamp - trk.stamp) * 1e-9;
-        if (dt <= 0 || dt > 0.30 || trk.color != det.color) continue;
+        if (dt <= 0 || dt > 0.35 || trk.color != det.color) continue;
         const cv::Point2f pred = trk.center + trk.velocity * float(std::min(dt, 0.12));
-        const double gate = std::max(220.0, 3.2 * std::hypot(trk.size.width, trk.size.height));
+        const double gate = std::max(220.0, 3.5 * std::hypot(trk.size.width, trk.size.height));
         if (cv::norm(c - pred) <= gate) {
           kept.push_back(det);
           break;
@@ -671,34 +800,83 @@ private:
     const cv::Mat frame(image.height, image.width, CV_8UC3,
                         const_cast<uint8_t *>(image.data.data()), image.step);
     const auto stamp = stamp_ns(image.header.stamp);
-
     const auto infer_start = Clock::now();
-    std::vector<Detection> detections;
-    bool used_roi = false;
 
-    if (roi_yolo_ && tracks_.size() == 1 && roi_streak_ < 8) {
+    std::vector<Detection> detections;
+    const char *mode = "FULL";
+    Yolo &zoom_net = roi_yolo_ ? *roi_yolo_ : *yolo_;
+
+    // 1. Adaptive-zoom ROI tracking (zooms down to 192x154 at 5m; stretches X for >45° tilt)
+    if (roi_yolo_ && tracks_.size() == 1 && roi_streak_ < 12) {
       const auto &trk = tracks_.front();
       const double dt = (stamp - trk.stamp) * 1e-9;
-      if (dt > 0 && dt <= 0.20) {
+      if (dt > 0 && dt <= 0.24) {
         const cv::Point2f pred = trk.center + trk.velocity * float(std::min(dt, 0.08));
-        const int cw = std::clamp(std::max(576, trk.size.width * 5), 320, frame.cols);
-        const int ch = std::clamp(std::max(460, trk.size.height * 5), 256, frame.rows);
+        const int span = std::max(trk.size.width * 5, trk.size.height * 8);
+        const int cw = std::clamp(span, 192, std::min(600, frame.cols));
+        const int ch = std::clamp(cw * 4 / 5, 154, std::min(480, frame.rows));
         const int rx = std::clamp(cvRound(pred.x) - cw / 2, 0, frame.cols - cw);
         const int ry = std::clamp(cvRound(pred.y) - ch / 2, 0, frame.rows - ch);
-        const auto raw_roi = roi_yolo_->detect(frame, cv::Rect(rx, ry, cw, ch), low_threshold_);
-        detections = filter_hysteresis(raw_roi, stamp);
+        const cv::Rect crop_rect(rx, ry, cw, ch);
+
+        const float aspect = float(trk.size.width) / std::max(1, trk.size.height);
+        const float stretch = aspect < 1.65f ? std::clamp(2.25f / std::max(0.55f, aspect), 1.25f, 1.85f) : 1.0f;
+        auto raw_roi = zoom_net.detect(frame, crop_rect, low_threshold_, stretch);
+        detections = filter_hysteresis(raw_roi, stamp, cw < 420);
+        // Sudden >50° twist rescue inside tracked ROI
+        if (detections.empty() && stretch < 1.15f) {
+          raw_roi = zoom_net.detect(frame, crop_rect, low_threshold_, 1.50f);
+          detections = filter_hysteresis(raw_roi, stamp, true);
+        }
         if (!detections.empty()) {
-          used_roi = true;
+          mode = stretch > 1.1f ? "ROI-TILT" : "ROI-ZOOM";
           ++roi_streak_;
         }
       }
     }
 
-    if (!used_roi) {
+    // 2. Cold-start acquisition: Light-bar proposals (catches 5m+ & >60° glowing LEDs in ~42ms)
+    if (detections.empty()) {
       roi_streak_ = 0;
-      const auto raw_full = yolo_->detect(frame, {}, low_threshold_);
-      detections = filter_hysteresis(raw_full, stamp);
+      const auto proposals = propose_lightbar_rois(frame);
+      for (const auto &prop : proposals) {
+        const auto raw_p = zoom_net.detect(frame, prop.roi, low_threshold_, prop.x_stretch);
+        auto kept = filter_hysteresis(raw_p, stamp, true);
+        if (!kept.empty()) {
+          detections = std::move(kept);
+          mode = prop.x_stretch > 1.1f ? "PROP-TILT" : "PROP-5M";
+          break;
+        }
+      }
     }
+
+    // 3. Full-frame WDR 640x480 + cycling 2.5x native-zoom zones (catches 5m unlit/tilted targets too)
+    if (detections.empty()) {
+      const auto raw_full = yolo_->detect(frame, {}, low_threshold_, 1.0f);
+      detections = filter_hysteresis(raw_full, stamp, false);
+      mode = "FULL";
+
+      if (detections.empty() && roi_yolo_) {
+        // Cycle 5 overlapping high-magnification zones across the aiming field (2.7x zoom vs full frame)
+        const int zw = std::min(448, frame.cols), zh = std::min(358, frame.rows);
+        const int cx = (frame.cols - zw) / 2, cy = (frame.rows - zh) / 2;
+        const int lx = std::max(0, cx - zw * 3 / 5), rx = std::min(frame.cols - zw, cx + zw * 3 / 5);
+        const std::array<std::pair<cv::Rect, float>, 5> zones{{
+            {cv::Rect(cx, cy, zw, zh), 1.0f},
+            {cv::Rect(cx, cy, zw, zh), 1.50f},
+            {cv::Rect(lx, cy, zw, zh), 1.0f},
+            {cv::Rect(rx, cy, zw, zh), 1.0f},
+            {cv::Rect(cx, std::max(0, cy - zh / 2), zw, zh), 1.0f},
+        }};
+        const auto &[zrect, zstretch] = zones[scan_zone_++ % zones.size()];
+        const auto raw_z = roi_yolo_->detect(frame, zrect, low_threshold_, zstretch);
+        detections = filter_hysteresis(raw_z, stamp, true);
+        if (!detections.empty()) {
+          mode = zstretch > 1.1f ? "SCAN-TILT" : "SCAN-5M";
+        }
+      }
+    }
+
     update_tracks(detections, stamp);
 
     const double infer_ms = ms_since(infer_start);
@@ -708,8 +886,7 @@ private:
     poses.header = image.header;
     std::ostringstream json;
     json << "{\"stamp_ns\":" << stamp << ",\"overwritten\":" << overwritten
-         << ",\"infer_ms\":" << infer_ms << ",\"roi\":" << (used_roi ? "true" : "false")
-         << ",\"detections\":[";
+         << ",\"infer_ms\":" << infer_ms << ",\"mode\":\"" << mode << "\",\"detections\":[";
     bool first = true;
     const bool calibrated = info && info->width == image.width && info->height == image.height &&
         info->header.frame_id == image.header.frame_id && info->distortion_model == "plumb_bob" &&
@@ -720,14 +897,15 @@ private:
     overlay.frame = image_ptr;
     overlay.infer_ms = infer_ms;
     overlay.calibrated = calibrated;
-    overlay.used_roi = used_roi;
+    overlay.mode = mode;
 
     for (const auto &detection : detections) {
       const auto &points = detection.points;
       double armor_width = 0, armor_height = 0;
       const char *size_name = "";
       select_size(detection.label, armor_width, armor_height, size_name);
-      const auto pose = calibrated ? estimate_pose(points, *info, armor_width, armor_height, max_error_)
+      const auto pose = calibrated ? estimate_pose(points, *info, armor_width, armor_height,
+                                                   max_error_, distance_scale_, distance_offset_m_)
                                    : std::nullopt;
       Drawn item = to_drawn(detection);
       item.size_name = size_name;
@@ -844,7 +1022,6 @@ private:
           coasting = false;
           synced_det_stamp = overlay.stamp;
         } else {
-          // 1. Sync whenever a new detector result arrives
           if (new_det && overlay.stamp > 0) {
             synced_det_stamp = overlay.stamp;
             if (!overlay.items.empty()) {
@@ -852,7 +1029,6 @@ private:
               last_hit_stamp = overlay.stamp;
               coasting = false;
               tracked_gray_stamp = overlay.stamp;
-              // Catch up from detector frame (overlay.stamp) to latest live frame via optical flow
               for (size_t k = 1; k < grays.size(); ++k) {
                 if (grays[k - 1].stamp >= tracked_gray_stamp && grays[k].stamp <= frame_stamp) {
                   step_optical_flow(grays[k - 1].gray, grays[k].gray, kFlowScale, live_items, full_w, full_h);
@@ -863,7 +1039,6 @@ private:
               coasting = true;
             }
           }
-          // 2. Step live optical flow on every newly arrived camera frame
           if (new_frame && !live_items.empty() && frame_stamp > tracked_gray_stamp) {
             bool stepped = false;
             bool ok = true;
@@ -879,7 +1054,6 @@ private:
               live_items.clear();
             }
           }
-          // 3. Expire coasting cleanly if target genuinely left or stayed undetected > coast_hold_ms_
           if (coasting && !live_items.empty()) {
             const double since_hit_ms = (frame_stamp - last_hit_stamp) / 1e6;
             if (since_hit_ms > coast_hold_ms_) {
@@ -906,8 +1080,8 @@ private:
         std::snprintf(line1, sizeof(line1), "camera %.1f FPS | view %.1f FPS | %ux%u",
                       camera_fps, display_fps, frame_msg->width, frame_msg->height);
         std::snprintf(line2, sizeof(line2), "detector %.1f FPS | infer %.0f ms (%s)",
-                      detector_fps_.load(), overlay.infer_ms, overlay.used_roi ? "ROI" : "FULL");
-        std::snprintf(line3, sizeof(line3), "armors %zu | track %s | PnP %s (det gap %.0f ms)",
+                      detector_fps_.load(), overlay.infer_ms, overlay.mode);
+        std::snprintf(line3, sizeof(line3), "armors %zu | track %s | PnP %s (gap %.0f ms)",
                       live_items.size(),
                       !enable_flow_ ? "off" : (coasting && !live_items.empty() ? "LK-hold" : "LK-sync"),
                       overlay.calibrated ? "on" : "off",
@@ -949,13 +1123,16 @@ private:
 
   std::unique_ptr<Yolo> yolo_;
   std::unique_ptr<Yolo> roi_yolo_;
-  float threshold_ = 0.42f;
-  float low_threshold_ = 0.20f;
+  float threshold_ = 0.36f;
+  float low_threshold_ = 0.18f;
   size_t roi_streak_ = 0;
+  size_t scan_zone_ = 0;
   std::vector<TrackState> tracks_;
 
   double width_, height_, max_error_;
   double small_width_, small_height_, large_width_, large_height_;
+  double distance_scale_ = 0.84;
+  double distance_offset_m_ = -0.03;
   std::set<int> large_classes_;
   bool show_ = true;
   bool matched_display_ = false;

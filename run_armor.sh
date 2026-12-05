@@ -12,11 +12,9 @@ package_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 workspace_dir="$(cd -- "$package_dir/../.." && pwd)"
 setup="$workspace_dir/install/setup.bash"
 
-# 优先使用保精度 INT8 量化快速模型 (416x320 全局 + 320x256 ROI)，不存在时自动回退到 FP32
+# 优先使用宽动态保精度 INT8 量化模型 (640x480 全局 + 320x256 自适应变焦 ROI)，不存在时自动回退到 FP32
 if [[ -n "${MODEL:-}" ]]; then
   model="$MODEL"
-elif [[ -r "$package_dir/models/armor_infantry_v8_416_int8.onnx" ]]; then
-  model="$package_dir/models/armor_infantry_v8_416_int8.onnx"
 elif [[ -r "$package_dir/models/armor_infantry_v8_int8.onnx" ]]; then
   model="$package_dir/models/armor_infantry_v8_int8.onnx"
 else
@@ -92,7 +90,9 @@ fi
 
 detector_args=(--ros-args -p "model:=$model" -p "show:=${SHOW:-true}"
   -p "threads:=${THREADS:-4}" -p "display_mode:=${DISPLAY_MODE:-live}"
-  -p "optical_flow:=${OPTICAL_FLOW:-true}")
+  -p "optical_flow:=${OPTICAL_FLOW:-true}"
+  -p "distance_scale:=${DISTANCE_SCALE:-0.84}"
+  -p "distance_offset_m:=${DISTANCE_OFFSET_M:--0.03}")
 if [[ -n "$roi_model" ]]; then
   detector_args+=(-p "roi_model:=$roi_model")
 fi
