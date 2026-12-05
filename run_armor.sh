@@ -91,7 +91,7 @@ PY
 fi
 
 detector_args=(--ros-args -p "model:=$model" -p "show:=${SHOW:-true}"
-  -p "threads:=${THREADS:-0}" -p "display_mode:=${DISPLAY_MODE:-live}"
+  -p "threads:=${THREADS:-4}" -p "display_mode:=${DISPLAY_MODE:-live}"
   -p "optical_flow:=${OPTICAL_FLOW:-true}")
 if [[ -n "$roi_model" ]]; then
   detector_args+=(-p "roi_model:=$roi_model")
