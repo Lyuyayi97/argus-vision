@@ -55,6 +55,23 @@ fi
 if [[ -n "${EXPOSURE_US:-}" ]]; then
   camera_args+=(-p "exposure_us:=${EXPOSURE_US}")
 fi
+# 自动读取亮度参数文件（hik_apply_params.py / hik_tuner.py 生成），没有就用相机 Flash 里的设置。
+params_file="${CAMERA_PARAMS:-$workspace_dir/camera_params.yaml}"
+if [[ -r "$params_file" ]]; then
+  while IFS='=' read -r key value; do
+    [[ -n "$value" && "$value" != None ]] || continue
+    if [[ "$key" == exposure_us && -n "${EXPOSURE_US:-}" ]]; then continue; fi
+    camera_args+=(-p "$key:=$value")
+  done < <(python3 - "$params_file" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+for key in ("exposure_us", "gain_db", "gamma"):
+    if cfg.get(key) is not None:
+        print(f"{key}={float(cfg[key])}")
+PY
+)
+  echo "已加载相机亮度参数：$params_file" >&2
+fi
 detector_args=(--ros-args -p "model:=$model" -p "show:=${SHOW:-true}"
   -p "threads:=${THREADS:-0}" -p "display_mode:=${DISPLAY_MODE:-live}")
 

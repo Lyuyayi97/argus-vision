@@ -123,6 +123,12 @@ void capture(rclcpp::Node &node) {
     warn(MV_CC_SetEnumValue(camera.handle, "GainAuto", 0), "GainAuto=Off");
     warn(MV_CC_SetFloatValue(camera.handle, "Gain", float(gain_db)), "Gain");
   }
+  const double gamma = node.declare_parameter<double>("gamma", 0.0);
+  if (gamma > 0) {
+    warn(MV_CC_SetBoolValue(camera.handle, "GammaEnable", true), "GammaEnable");
+    warn(MV_CC_SetEnumValue(camera.handle, "GammaSelector", 1), "GammaSelector=User");
+    warn(MV_CC_SetFloatValue(camera.handle, "Gamma", float(gamma)), "Gamma");
+  }
   if (frame_rate > 0) {
     warn(MV_CC_SetBoolValue(camera.handle, "AcquisitionFrameRateEnable", true), "AcquisitionFrameRateEnable");
     warn(MV_CC_SetFloatValue(camera.handle, "AcquisitionFrameRate", float(frame_rate)), "AcquisitionFrameRate");
@@ -132,9 +138,11 @@ void capture(rclcpp::Node &node) {
     warn(MV_CC_SetGrabStrategy(camera.handle, MV_GrabStrategy_LatestImagesOnly), "GrabStrategy=LatestImagesOnly");
   }
   MVCC_FLOATVALUE exposure{};
+  MVCC_FLOATVALUE gain{};
   if (MV_CC_GetFloatValue(camera.handle, "ExposureTime", &exposure) == MV_OK) {
-    RCLCPP_INFO(node.get_logger(), "Exposure %.1f us, latest_only=%s", exposure.fCurValue,
-                latest_only ? "true" : "false");
+    MV_CC_GetFloatValue(camera.handle, "Gain", &gain);
+    RCLCPP_INFO(node.get_logger(), "Exposure %.1f us, gain %.2f dB, latest_only=%s", exposure.fCurValue,
+                gain.fCurValue, latest_only ? "true" : "false");
   }
   check(MV_CC_StartGrabbing(camera.handle), "Start capture");
   camera.grabbing = true;
