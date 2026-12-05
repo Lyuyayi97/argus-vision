@@ -1,23 +1,38 @@
 #!/usr/bin/env bash
 # 用法：
-#   bash run_armor.sh                     相机 + 识别 + X5 实时窗口（二维识别）
+#   bash run_armor.sh                     相机 + 识别 + 光流追帧 + X5 实时窗口（二维识别）
 #   bash run_armor.sh camera.yaml         同上，并加载标定：自动按大/小装甲板尺寸测距
 #   bash run_armor.sh --check             样例视频自检（终端输出）
 #   bash run_armor.sh --view-video        样例视频 + 窗口显示识别结果（不需要相机）
-# 可选环境变量：SHOW=false 关闭窗口；EXPOSURE_US=3000 设置曝光；THREADS=6 推理线程数；
-#               DISPLAY_MODE=matched 显示与识别结果同一帧（默认 live 实时帧）
+# 可选环境变量：SHOW=false 关闭窗口；EXPOSURE_US=2000 设置曝光；THREADS=6 推理线程数；
+#               DISPLAY_MODE=matched 显示与识别结果同一帧；OPTICAL_FLOW=false 关闭光流追帧
 set -eo pipefail
 
 package_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 workspace_dir="$(cd -- "$package_dir/../.." && pwd)"
 setup="$workspace_dir/install/setup.bash"
-model="$package_dir/models/armor_infantry_v8_fp32.onnx"
+
+# 优先使用保精度 INT8 量化快速模型 (416x320 全局 + 320x256 ROI)，不存在时自动回退到 FP32
+if [[ -n "${MODEL:-}" ]]; then
+  model="$MODEL"
+elif [[ -r "$package_dir/models/armor_infantry_v8_416_int8.onnx" ]]; then
+  model="$package_dir/models/armor_infantry_v8_416_int8.onnx"
+elif [[ -r "$package_dir/models/armor_infantry_v8_int8.onnx" ]]; then
+  model="$package_dir/models/armor_infantry_v8_int8.onnx"
+else
+  model="$package_dir/models/armor_infantry_v8_fp32.onnx"
+fi
+
+roi_model="${ROI_MODEL:-}"
+if [[ -z "$roi_model" && -r "$package_dir/models/armor_infantry_v8_roi320_int8.onnx" ]]; then
+  roi_model="$package_dir/models/armor_infantry_v8_roi320_int8.onnx"
+fi
+
 if [[ ! -r "$setup" || ! -r "$model" ]]; then
   echo "找不到编译环境或模型。请先在 $workspace_dir 编译，并检查 models 目录。" >&2
   exit 1
 fi
 
-# Start both nodes with the same ROS environment, regardless of the current directory.
 if [[ -r /opt/tros/humble/setup.bash ]]; then
   source /opt/tros/humble/setup.bash
 else
@@ -44,6 +59,7 @@ if (( $# > 1 )); then
   echo "用法：bash $0 [--check | --view-video | 相机标定.yaml]" >&2
   exit 2
 fi
+
 camera_args=(--ros-args)
 if (( $# == 1 )); then
   if [[ ! -r "$1" ]]; then
@@ -55,6 +71,7 @@ fi
 if [[ -n "${EXPOSURE_US:-}" ]]; then
   camera_args+=(-p "exposure_us:=${EXPOSURE_US}")
 fi
+
 # 自动读取亮度参数文件（hik_apply_params.py / hik_tuner.py 生成），没有就用相机 Flash 里的设置。
 params_file="${CAMERA_PARAMS:-$workspace_dir/camera_params.yaml}"
 if [[ -r "$params_file" ]]; then
@@ -72,8 +89,13 @@ PY
 )
   echo "已加载相机亮度参数：$params_file" >&2
 fi
+
 detector_args=(--ros-args -p "model:=$model" -p "show:=${SHOW:-true}"
-  -p "threads:=${THREADS:-0}" -p "display_mode:=${DISPLAY_MODE:-live}")
+  -p "threads:=${THREADS:-0}" -p "display_mode:=${DISPLAY_MODE:-live}"
+  -p "optical_flow:=${OPTICAL_FLOW:-true}")
+if [[ -n "$roi_model" ]]; then
+  detector_args+=(-p "roi_model:=$roi_model")
+fi
 
 prefix="$(ros2 pkg prefix robomaster_bench)"
 executables="$prefix/lib/robomaster_bench"

@@ -2,6 +2,7 @@
 #include <opencv2/dnn.hpp>
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 #include <opencv2/videoio.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -46,7 +48,6 @@ constexpr const char *classes[] = {"sentry", "hero", "engineer", "infantry_3",
 const cv::Scalar draw_colors[] = {{255, 140, 0}, {0, 0, 255}, {230, 230, 230}, {255, 0, 255}};
 
 int default_threads() {
-  // Leave two cores for the camera node, DDS and the display thread.
   const unsigned cores = std::thread::hardware_concurrency();
   return cores > 2 ? int(cores) - 2 : 1;
 }
@@ -59,6 +60,13 @@ bool has_display() {
 
 double ms_since(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+cv::Point2f quad_center(const std::vector<cv::Point2f> &pts) {
+  cv::Point2f c(0.f, 0.f);
+  if (pts.empty()) return c;
+  for (const auto &p : pts) c += p;
+  return c * (1.f / float(pts.size()));
 }
 
 struct Detection {
@@ -82,6 +90,16 @@ public:
     Ort::AllocatorWithDefaultOptions allocator;
     input_name_ = session_.GetInputNameAllocated(0, allocator).get();
     output_name_ = session_.GetOutputNameAllocated(0, allocator).get();
+
+    const auto in_shape = session_.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    if (in_shape.size() == 4 && in_shape[2] > 0 && in_shape[3] > 0) {
+      input_height_ = int(in_shape[2]);
+      input_width_ = int(in_shape[3]);
+    }
+    const auto out_shape = session_.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    if (out_shape.size() == 3 && out_shape[1] == 21 && out_shape[2] > 0) {
+      anchors_ = int(out_shape[2]);
+    }
   }
 #else
       : net_(cv::dnn::readNetFromONNX(path)), threshold_(threshold) {
@@ -89,39 +107,53 @@ public:
   }
 #endif
 
-  std::vector<Detection> detect(const cv::Mat &frame) {
-    constexpr int input_width = 640, input_height = 480;
-    const double scale = std::min(double(input_width) / frame.cols, double(input_height) / frame.rows);
-    const int width = std::clamp(cvRound(frame.cols * scale), 1, input_width);
-    const int height = std::clamp(cvRound(frame.rows * scale), 1, input_height);
-    const int left = (input_width - width) / 2;
-    const int top = (input_height - height) / 2;
-    input_.create(input_height, input_width, CV_8UC3);
+  int input_width() const { return input_width_; }
+  int input_height() const { return input_height_; }
+
+  std::vector<Detection> detect(const cv::Mat &frame, cv::Rect roi = {}, float min_score = -1.f) {
+    if (roi.empty()) {
+      roi = cv::Rect(0, 0, frame.cols, frame.rows);
+    } else {
+      roi &= cv::Rect(0, 0, frame.cols, frame.rows);
+      if (roi.width < 32 || roi.height < 32) {
+        roi = cv::Rect(0, 0, frame.cols, frame.rows);
+      }
+    }
+    const cv::Mat view = (roi.width == frame.cols && roi.height == frame.rows) ? frame : frame(roi);
+    const float score_cut = min_score > 0.f ? min_score : threshold_;
+
+    const double scale = std::min(double(input_width_) / view.cols, double(input_height_) / view.rows);
+    const int width = std::clamp(cvRound(view.cols * scale), 1, input_width_);
+    const int height = std::clamp(cvRound(view.rows * scale), 1, input_height_);
+    const int left = (input_width_ - width) / 2;
+    const int top = (input_height_ - height) / 2;
+    input_.create(input_height_, input_width_, CV_8UC3);
     input_.setTo(cv::Scalar::all(124));
-    cv::resize(frame, input_(cv::Rect(left, top, width, height)), {width, height}, 0, 0, cv::INTER_LINEAR);
+    cv::resize(view, input_(cv::Rect(left, top, width, height)), {width, height}, 0, 0, cv::INTER_LINEAR);
     cv::dnn::blobFromImage(input_, blob_, 1.0 / 255, {}, {}, true);
 #ifdef ARMOR_USE_ONNXRUNTIME
-    const std::array<int64_t, 4> dims{1, 3, input_height, input_width};
+    const std::array<int64_t, 4> dims{1, 3, input_height_, input_width_};
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     auto tensor = Ort::Value::CreateTensor<float>(memory, blob_.ptr<float>(), blob_.total(),
                                                   dims.data(), dims.size());
     const char *input_names[] = {input_name_.c_str()};
     const char *output_names[] = {output_name_.c_str()};
     auto outputs = session_.Run(Ort::RunOptions{nullptr}, input_names, &tensor, 1, output_names, 1);
-    const auto shape = outputs.front().GetTensorTypeAndShapeInfo();
-    if (shape.GetShape() != std::vector<int64_t>{1, 21, 6300} ||
-        shape.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-      throw std::runtime_error("Expected Infantry v8 output [1,21,6300] float32");
+    const auto shape_info = outputs.front().GetTensorTypeAndShapeInfo();
+    const auto out_dims = shape_info.GetShape();
+    if (out_dims.size() != 3 || out_dims[0] != 1 || out_dims[1] != 21 || out_dims[2] <= 0 ||
+        shape_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+      throw std::runtime_error("Expected Infantry v8 output [1,21,N] float32");
     }
-    const cv::Mat rows(21, 6300, CV_32F, outputs.front().GetTensorMutableData<float>());
+    const cv::Mat rows(21, int(out_dims[2]), CV_32F, outputs.front().GetTensorMutableData<float>());
 #else
     net_.setInput(blob_);
     const cv::Mat output = net_.forward();
     if (output.dims != 3 || output.size[0] != 1 || output.size[1] != 21 ||
-        output.size[2] != 6300 || output.type() != CV_32F) {
-      throw std::runtime_error("Expected Infantry v8 output [1,21,6300] float32");
+        output.size[2] <= 0 || output.type() != CV_32F) {
+      throw std::runtime_error("Expected Infantry v8 output [1,21,N] float32");
     }
-    const cv::Mat rows(21, 6300, CV_32F, const_cast<float *>(output.ptr<float>()));
+    const cv::Mat rows(21, output.size[2], CV_32F, const_cast<float *>(output.ptr<float>()));
 #endif
     std::vector<Detection> detections;
     std::vector<cv::Rect> boxes;
@@ -129,21 +161,23 @@ public:
     const auto pixel = [](double value, int bound) {
       return cvRound(std::clamp(value, 0.0, double(bound)));
     };
+    const float ox = float(roi.x), oy = float(roi.y);
     for (int i = 0; i < rows.cols; ++i) {
       int label = 0;
       for (int c = 1; c < 9; ++c) {
         if (rows.at<float>(4 + c, i) > rows.at<float>(4 + label, i)) label = c;
       }
       const float score = rows.at<float>(4 + label, i);
-      if (!std::isfinite(score) || score <= threshold_) continue;
+      if (!std::isfinite(score) || score <= score_cut) continue;
       int color = 0;
       for (int c = 1; c < 4; ++c) {
         if (rows.at<float>(c, i) > rows.at<float>(color, i)) color = c;
       }
       std::vector<cv::Point2f> points;
+      points.reserve(4);
       for (int point : {0, 3, 2, 1}) {
-        points.emplace_back((rows.at<float>(13 + 2 * point, i) - left) / scale,
-                            (rows.at<float>(14 + 2 * point, i) - top) / scale);
+        points.emplace_back(float((rows.at<float>(13 + 2 * point, i) - left) / scale) + ox,
+                            float((rows.at<float>(14 + 2 * point, i) - top) / scale) + oy);
       }
       if (!std::all_of(points.begin(), points.end(), [](const auto &p) {
         return std::isfinite(p.x) && std::isfinite(p.y);
@@ -163,7 +197,7 @@ public:
       scores.push_back(score);
     }
     std::vector<int> keep;
-    cv::dnn::NMSBoxes(boxes, scores, threshold_, 0.45f, keep);
+    cv::dnn::NMSBoxes(boxes, scores, score_cut, 0.45f, keep);
     std::vector<Detection> result;
     for (size_t i = 0; i < std::min<size_t>(16, keep.size()); ++i) {
       result.push_back(std::move(detections[keep[i]]));
@@ -179,7 +213,10 @@ private:
 #else
   cv::dnn::Net net_;
 #endif
-  cv::Mat input_, blob_;  // reused between frames to avoid per-frame allocation
+  int input_width_ = 640;
+  int input_height_ = 480;
+  int anchors_ = 6300;
+  cv::Mat input_, blob_;
   float threshold_;
 };
 
@@ -256,7 +293,7 @@ private:
   cv::Matx22d covariance_{};
 };
 
-// ---------- drawing (shared by the live node and --view-video) ----------
+// ---------- drawing & optical-flow zero-lag tracking ----------
 
 struct Drawn {
   std::vector<cv::Point2f> points;
@@ -264,7 +301,7 @@ struct Drawn {
   int color = 0;
   float score = 0;
   bool pose_valid = false;
-  double distance = 0;  // straight-line distance camera -> armor center, meters
+  double distance = 0;
   const char *size_name = "";
 };
 
@@ -277,9 +314,72 @@ Drawn to_drawn(const Detection &detection) {
   return item;
 }
 
-void draw_items(cv::Mat &canvas, const std::vector<Drawn> &items, double scale, bool stale) {
+float median_of(std::vector<float> &v) {
+  const size_t mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + mid, v.end());
+  return v[mid];
+}
+
+// Track armor 4-point quads across two downscaled grayscale frames via forward-backward PyrLK.
+bool step_optical_flow(const cv::Mat &prev_gray, const cv::Mat &curr_gray, double flow_scale,
+                       std::vector<Drawn> &items, int full_w, int full_h) {
+  if (prev_gray.empty() || curr_gray.empty() || prev_gray.size() != curr_gray.size() || items.empty()) {
+    return false;
+  }
+  std::vector<Drawn> next_items;
+  next_items.reserve(items.size());
+  for (auto item : items) {
+    if (item.points.size() != 4) continue;
+    std::vector<cv::Point2f> probes;
+    probes.reserve(9);
+    for (int i = 0; i < 4; ++i) {
+      probes.push_back(item.points[i] * float(flow_scale));
+      probes.push_back((item.points[i] + item.points[(i + 1) % 4]) * float(0.5 * flow_scale));
+    }
+    probes.push_back(quad_center(item.points) * float(flow_scale));
+
+    std::vector<cv::Point2f> valid_p0;
+    for (const auto &p : probes) {
+      if (p.x >= 2.f && p.y >= 2.f && p.x < prev_gray.cols - 2 && p.y < prev_gray.rows - 2) {
+        valid_p0.push_back(p);
+      }
+    }
+    if (valid_p0.size() < 4) continue;
+
+    std::vector<cv::Point2f> p1, p0_back;
+    std::vector<uchar> st_f, st_b;
+    std::vector<float> err_f, err_b;
+    const cv::TermCriteria term(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.03);
+    cv::calcOpticalFlowPyrLK(prev_gray, curr_gray, valid_p0, p1, st_f, err_f, {19, 19}, 3, term);
+    cv::calcOpticalFlowPyrLK(curr_gray, prev_gray, p1, p0_back, st_b, err_b, {19, 19}, 3, term);
+
+    std::vector<float> dxs, dys;
+    for (size_t i = 0; i < valid_p0.size(); ++i) {
+      if (!st_f[i] || !st_b[i]) continue;
+      if (cv::norm(valid_p0[i] - p0_back[i]) > 4.5f) continue;
+      dxs.push_back(float((p1[i].x - valid_p0[i].x) / flow_scale));
+      dys.push_back(float((p1[i].y - valid_p0[i].y) / flow_scale));
+    }
+    if (dxs.size() < 3) continue;
+
+    const float dx = median_of(dxs);
+    const float dy = median_of(dys);
+    for (auto &pt : item.points) {
+      pt.x += dx;
+      pt.y += dy;
+    }
+    const auto c = quad_center(item.points);
+    if (c.x >= 6.f && c.y >= 6.f && c.x <= full_w - 6 && c.y <= full_h - 6) {
+      next_items.push_back(std::move(item));
+    }
+  }
+  items = std::move(next_items);
+  return !items.empty();
+}
+
+void draw_items(cv::Mat &canvas, const std::vector<Drawn> &items, double scale) {
   for (const auto &item : items) {
-    const cv::Scalar color = stale ? cv::Scalar(120, 120, 120) : draw_colors[item.color & 3];
+    const cv::Scalar color = draw_colors[item.color & 3];
     std::vector<cv::Point> polygon;
     cv::Point2f center(0, 0);
     for (const auto &p : item.points) {
@@ -321,17 +421,16 @@ class Detector : public rclcpp::Node {
 public:
   Detector() : Node("armor_detector") {
     const auto model = declare_parameter<std::string>("model", "");
-    const double threshold = declare_parameter<double>("score_threshold", 0.45);
+    const auto roi_model = declare_parameter<std::string>("roi_model", "");
+    threshold_ = float(declare_parameter<double>("score_threshold", 0.42));
+    low_threshold_ = float(declare_parameter<double>("low_score_threshold", 0.20));
     const int threads = int(declare_parameter<int64_t>("threads", 0));
-    // Optional manual override. Leave at 0 to use the built-in RoboMaster armor sizes below.
     width_ = declare_parameter<double>("light_spacing_m", 0);
     height_ = declare_parameter<double>("light_length_m", 0);
-    // Built-in sizes of the four light-bar end points (meters). Edit only if your armor differs.
     small_width_ = declare_parameter<double>("small_armor_width_m", 0.135);
     small_height_ = declare_parameter<double>("small_armor_height_m", 0.055);
     large_width_ = declare_parameter<double>("large_armor_width_m", 0.225);
     large_height_ = declare_parameter<double>("large_armor_height_m", 0.055);
-    // Class indices that carry large armor: 1 hero, 8 base_large. Add 3/4/5 for balance infantry.
     for (const auto id : declare_parameter("large_armor_classes", std::vector<int64_t>{1, 8})) {
       large_classes_.insert(int(id));
     }
@@ -340,6 +439,9 @@ public:
     display_width_ = int(declare_parameter<int64_t>("display_width", 960));
     matched_display_ = declare_parameter<std::string>("display_mode", "live") == "matched";
     overlay_timeout_ms_ = declare_parameter<double>("overlay_timeout_ms", 1500);
+    coast_hold_ms_ = declare_parameter<double>("coast_hold_ms", 240);
+    enable_flow_ = declare_parameter<bool>("optical_flow", true);
+
     const auto axis = declare_parameter("bench_axis", std::vector<double>{});
     const auto zero = declare_parameter("bench_zero_normal", std::vector<double>{});
     if (!axis.empty() || !zero.empty()) {
@@ -359,29 +461,51 @@ public:
       }
       zero_ = planar * (1 / length);
     }
-    if (model.empty() || !(threshold > 0 && threshold < 1) || !(max_error_ > 0) ||
-        !((width_ == 0 && height_ == 0) || (width_ > 0 && height_ > 0)) ||
+    if (model.empty() || !(threshold_ > 0 && threshold_ < 1) || !(low_threshold_ > 0 && low_threshold_ <= threshold_) ||
+        !(max_error_ > 0) || !((width_ == 0 && height_ == 0) || (width_ > 0 && height_ > 0)) ||
         !(small_width_ > 0 && small_height_ > 0 && large_width_ > 0 && large_height_ > 0) ||
         display_width_ < 160) {
-      throw std::invalid_argument("Provide model; armor sizes must be positive (manual override: both or neither)");
+      throw std::invalid_argument("Provide model; thresholds and armor sizes must be valid");
     }
     if (show_ && !has_display()) {
       RCLCPP_WARN(get_logger(), "No DISPLAY: local window disabled. View /armor/debug_image instead.");
       show_ = false;
     }
-    yolo_ = std::make_unique<Yolo>(model, threshold, threads);
-    RCLCPP_INFO(get_logger(), "inference threads=%d, window=%s, armor size=%s",
-                threads > 0 ? threads : default_threads(), show_ ? "on" : "off",
-                width_ > 0 ? "manual" : "auto (small/large by class)");
+    yolo_ = std::make_unique<Yolo>(model, threshold_, threads);
+    if (!roi_model.empty()) {
+      roi_yolo_ = std::make_unique<Yolo>(roi_model, threshold_, threads);
+    }
+    RCLCPP_INFO(get_logger(), "global=%dx%d, roi=%s, threads=%d, window=%s, flow=%s",
+                yolo_->input_width(), yolo_->input_height(),
+                roi_yolo_ ? (std::to_string(roi_yolo_->input_width()) + "x" +
+                             std::to_string(roi_yolo_->input_height())).c_str() : "off",
+                threads > 0 ? threads : default_threads(),
+                show_ ? "on" : "off", enable_flow_ ? "on" : "off");
+
     const auto qos = rclcpp::SensorDataQoS().keep_last(1);
     output_ = create_publisher<std_msgs::msg::String>("/armor/detections", qos);
     poses_ = create_publisher<geometry_msgs::msg::PoseArray>("/armor/raw_poses", qos);
     debug_ = create_publisher<Image>("/armor/debug_image", qos);
     images_ = create_subscription<Image>("/camera/image_raw", qos, [this](Image::ConstSharedPtr msg) {
       ++received_;
-      {
+      if (msg->encoding == "bgr8" && msg->width > 0 && msg->height > 0 &&
+          msg->data.size() >= size_t(msg->step) * msg->height) {
+        cv::Mat gray_small;
+        if (enable_flow_ && !matched_display_) {
+          const cv::Mat raw(msg->height, msg->width, CV_8UC3,
+                            const_cast<uint8_t *>(msg->data.data()), msg->step);
+          cv::Mat small_bgr;
+          cv::resize(raw, small_bgr, {}, kFlowScale, kFlowScale, cv::INTER_LINEAR);
+          cv::cvtColor(small_bgr, gray_small, cv::COLOR_BGR2GRAY);
+        }
         std::lock_guard view_lock(view_mutex_);
         view_frame_ = msg;
+        if (!gray_small.empty()) {
+          gray_ring_.push_back({stamp_ns(msg->header.stamp), std::move(gray_small)});
+          if (gray_ring_.size() > 20) {
+            gray_ring_.pop_front();
+          }
+        }
       }
       std::lock_guard lock(mutex_);
       if (pending_) {
@@ -415,12 +539,29 @@ public:
   }
 
 private:
+  static constexpr double kFlowScale = 0.5;
+
+  struct GrayFrame {
+    int64_t stamp = 0;
+    cv::Mat gray;
+  };
+
+  struct TrackState {
+    cv::Point2f center{};
+    cv::Point2f velocity{};  // px/s
+    cv::Size size{};
+    int color = 0;
+    int label = 0;
+    int64_t stamp = 0;
+  };
+
   struct Overlay {
     int64_t stamp = 0;
     Image::ConstSharedPtr frame;
     std::vector<Drawn> items;
     double infer_ms = 0;
     bool calibrated = false;
+    bool used_roi = false;
   };
 
   void run() {
@@ -436,7 +577,7 @@ private:
         if (stopping_) {
           return;
         }
-        const auto deadline = Clock::now() + std::chrono::milliseconds(3);
+        const auto deadline = Clock::now() + std::chrono::milliseconds(2);
         ready_.wait_until(lock, deadline, [this] {
           return stopping_ || info_.count(stamp_ns(pending_->header.stamp)) != 0;
         });
@@ -477,6 +618,50 @@ private:
     }
   }
 
+  std::vector<Detection> filter_hysteresis(const std::vector<Detection> &raw, int64_t stamp) const {
+    std::vector<Detection> kept;
+    for (const auto &det : raw) {
+      if (det.confidence >= threshold_) {
+        kept.push_back(det);
+        continue;
+      }
+      // Low-confidence continuation: keep shaking targets that match a recent track
+      const auto c = quad_center(det.points);
+      for (const auto &trk : tracks_) {
+        const double dt = (stamp - trk.stamp) * 1e-9;
+        if (dt <= 0 || dt > 0.30 || trk.color != det.color) continue;
+        const cv::Point2f pred = trk.center + trk.velocity * float(std::min(dt, 0.12));
+        const double gate = std::max(220.0, 3.2 * std::hypot(trk.size.width, trk.size.height));
+        if (cv::norm(c - pred) <= gate) {
+          kept.push_back(det);
+          break;
+        }
+      }
+    }
+    return kept;
+  }
+
+  void update_tracks(const std::vector<Detection> &detections, int64_t stamp) {
+    if (detections.empty()) return;
+    std::vector<TrackState> updated;
+    updated.reserve(detections.size());
+    for (const auto &det : detections) {
+      const auto c = quad_center(det.points);
+      cv::Point2f vel(0.f, 0.f);
+      for (const auto &prev : tracks_) {
+        const double dt = (stamp - prev.stamp) * 1e-9;
+        if (dt > 1e-3 && dt <= 0.25 && prev.color == det.color &&
+            cv::norm(c - prev.center) <= 320.0) {
+          const cv::Point2f inst_v = (c - prev.center) * float(1.0 / dt);
+          vel = prev.velocity * 0.35f + inst_v * 0.65f;
+          break;
+        }
+      }
+      updated.push_back({c, vel, det.box.size(), det.color, det.label, stamp});
+    }
+    tracks_ = std::move(updated);
+  }
+
   void process(const Image::ConstSharedPtr &image_ptr, const Info *info, size_t overwritten) {
     const Image &image = *image_ptr;
     if (image.encoding != "bgr8" || image.width == 0 || image.height == 0 ||
@@ -485,26 +670,58 @@ private:
     }
     const cv::Mat frame(image.height, image.width, CV_8UC3,
                         const_cast<uint8_t *>(image.data.data()), image.step);
+    const auto stamp = stamp_ns(image.header.stamp);
+
     const auto infer_start = Clock::now();
-    const auto detections = yolo_->detect(frame);
+    std::vector<Detection> detections;
+    bool used_roi = false;
+
+    if (roi_yolo_ && tracks_.size() == 1 && roi_streak_ < 8) {
+      const auto &trk = tracks_.front();
+      const double dt = (stamp - trk.stamp) * 1e-9;
+      if (dt > 0 && dt <= 0.20) {
+        const cv::Point2f pred = trk.center + trk.velocity * float(std::min(dt, 0.08));
+        const int cw = std::clamp(std::max(576, trk.size.width * 5), 320, frame.cols);
+        const int ch = std::clamp(std::max(460, trk.size.height * 5), 256, frame.rows);
+        const int rx = std::clamp(cvRound(pred.x) - cw / 2, 0, frame.cols - cw);
+        const int ry = std::clamp(cvRound(pred.y) - ch / 2, 0, frame.rows - ch);
+        const auto raw_roi = roi_yolo_->detect(frame, cv::Rect(rx, ry, cw, ch), low_threshold_);
+        detections = filter_hysteresis(raw_roi, stamp);
+        if (!detections.empty()) {
+          used_roi = true;
+          ++roi_streak_;
+        }
+      }
+    }
+
+    if (!used_roi) {
+      roi_streak_ = 0;
+      const auto raw_full = yolo_->detect(frame, {}, low_threshold_);
+      detections = filter_hysteresis(raw_full, stamp);
+    }
+    update_tracks(detections, stamp);
+
     const double infer_ms = ms_since(infer_start);
     last_infer_ms_ = infer_ms;
+
     geometry_msgs::msg::PoseArray poses;
     poses.header = image.header;
     std::ostringstream json;
-    const auto stamp = stamp_ns(image.header.stamp);
     json << "{\"stamp_ns\":" << stamp << ",\"overwritten\":" << overwritten
-         << ",\"infer_ms\":" << infer_ms << ",\"detections\":[";
+         << ",\"infer_ms\":" << infer_ms << ",\"roi\":" << (used_roi ? "true" : "false")
+         << ",\"detections\":[";
     bool first = true;
-    // PnP only needs a matching camera_info; armor sizes come from the class when not given.
     const bool calibrated = info && info->width == image.width && info->height == image.height &&
         info->header.frame_id == image.header.frame_id && info->distortion_model == "plumb_bob" &&
         info->d.size() == 5 && info->k[0] > 0 && info->k[4] > 0;
+
     Overlay overlay;
     overlay.stamp = stamp;
     overlay.frame = image_ptr;
     overlay.infer_ms = infer_ms;
     overlay.calibrated = calibrated;
+    overlay.used_roi = used_roi;
+
     for (const auto &detection : detections) {
       const auto &points = detection.points;
       double armor_width = 0, armor_height = 0;
@@ -570,16 +787,23 @@ private:
     overlay_ = std::move(overlay);
   }
 
-  // Runs at camera rate, independent of the (slower) inference thread.
   void display_loop() {
     if (show_) {
       cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
       cv::resizeWindow(kWindow, display_width_, display_width_ * 4 / 5);
     }
     int64_t shown_stamp = -1;
+    int64_t synced_det_stamp = 0;
+    int64_t last_hit_stamp = 0;
+    int64_t tracked_gray_stamp = 0;
+    bool coasting = false;
+    std::vector<Drawn> live_items;
+
+    auto last_draw = Clock::now();
     auto fps_start = Clock::now();
     size_t shown = 0, received_start = received_.load();
     double display_fps = 0, camera_fps = 0;
+
     while (!stop_display_) {
       const double elapsed = std::chrono::duration<double>(Clock::now() - fps_start).count();
       if (elapsed >= 1.0) {
@@ -593,15 +817,77 @@ private:
       const bool publish = debug_->get_subscription_count() > 0;
       Image::ConstSharedPtr frame_msg;
       Overlay overlay;
+      std::vector<GrayFrame> grays;
       if (show_ || publish) {
         std::lock_guard view_lock(view_mutex_);
         overlay = overlay_;
         frame_msg = matched_display_ ? overlay_.frame : view_frame_;
+        if (enable_flow_ && !matched_display_) {
+          grays.assign(gray_ring_.begin(), gray_ring_.end());
+        }
       }
-      if (frame_msg && stamp_ns(frame_msg->header.stamp) != shown_stamp &&
+
+      const int64_t frame_stamp = frame_msg ? stamp_ns(frame_msg->header.stamp) : -1;
+      const bool new_frame = frame_stamp != shown_stamp;
+      const bool new_det = overlay.stamp != synced_det_stamp;
+      const bool refresh_status = show_ && Clock::now() - last_draw >= std::chrono::milliseconds(250);
+
+      if (frame_msg && (new_frame || new_det || refresh_status) &&
           frame_msg->encoding == "bgr8" && frame_msg->width > 0 &&
           frame_msg->data.size() >= size_t(frame_msg->step) * frame_msg->height) {
-        const int64_t frame_stamp = stamp_ns(frame_msg->header.stamp);
+
+        const int full_w = int(frame_msg->width), full_h = int(frame_msg->height);
+
+        if (matched_display_ || !enable_flow_) {
+          const double age_ms = overlay.stamp ? (now().nanoseconds() - overlay.stamp) / 1e6 : 1e9;
+          live_items = (overlay.stamp && age_ms <= overlay_timeout_ms_) ? overlay.items : std::vector<Drawn>{};
+          coasting = false;
+          synced_det_stamp = overlay.stamp;
+        } else {
+          // 1. Sync whenever a new detector result arrives
+          if (new_det && overlay.stamp > 0) {
+            synced_det_stamp = overlay.stamp;
+            if (!overlay.items.empty()) {
+              live_items = overlay.items;
+              last_hit_stamp = overlay.stamp;
+              coasting = false;
+              tracked_gray_stamp = overlay.stamp;
+              // Catch up from detector frame (overlay.stamp) to latest live frame via optical flow
+              for (size_t k = 1; k < grays.size(); ++k) {
+                if (grays[k - 1].stamp >= tracked_gray_stamp && grays[k].stamp <= frame_stamp) {
+                  step_optical_flow(grays[k - 1].gray, grays[k].gray, kFlowScale, live_items, full_w, full_h);
+                  tracked_gray_stamp = grays[k].stamp;
+                }
+              }
+            } else {
+              coasting = true;
+            }
+          }
+          // 2. Step live optical flow on every newly arrived camera frame
+          if (new_frame && !live_items.empty() && frame_stamp > tracked_gray_stamp) {
+            bool stepped = false;
+            bool ok = true;
+            for (size_t k = 1; k < grays.size(); ++k) {
+              if (grays[k - 1].stamp >= tracked_gray_stamp && grays[k].stamp <= frame_stamp) {
+                ok = step_optical_flow(grays[k - 1].gray, grays[k].gray, kFlowScale, live_items, full_w, full_h);
+                tracked_gray_stamp = grays[k].stamp;
+                stepped = true;
+                if (!ok) break;
+              }
+            }
+            if (coasting && (!ok || !stepped)) {
+              live_items.clear();
+            }
+          }
+          // 3. Expire coasting cleanly if target genuinely left or stayed undetected > coast_hold_ms_
+          if (coasting && !live_items.empty()) {
+            const double since_hit_ms = (frame_stamp - last_hit_stamp) / 1e6;
+            if (since_hit_ms > coast_hold_ms_) {
+              live_items.clear();
+            }
+          }
+        }
+
         const cv::Mat frame(frame_msg->height, frame_msg->width, CV_8UC3,
                             const_cast<uint8_t *>(frame_msg->data.data()), frame_msg->step);
         const double scale = std::min(1.0, double(display_width_) / frame.cols);
@@ -611,25 +897,27 @@ private:
         } else {
           frame.copyTo(canvas);
         }
-        const double lag_ms = overlay.stamp ? (frame_stamp - overlay.stamp) / 1e6 : 0;
-        const double age_ms = overlay.stamp ? (now().nanoseconds() - overlay.stamp) / 1e6 : 0;
-        const bool stale = !overlay.stamp || age_ms > overlay_timeout_ms_;
-        if (overlay.stamp && age_ms <= 2 * overlay_timeout_ms_) {
-          draw_items(canvas, overlay.items, scale, stale);
+        if (!live_items.empty()) {
+          draw_items(canvas, live_items, scale);
         }
+
+        const double raw_lag_ms = overlay.stamp ? std::max(0.0, (frame_stamp - overlay.stamp) / 1e6) : 0.0;
         char line1[160], line2[160], line3[160];
         std::snprintf(line1, sizeof(line1), "camera %.1f FPS | view %.1f FPS | %ux%u",
                       camera_fps, display_fps, frame_msg->width, frame_msg->height);
-        std::snprintf(line2, sizeof(line2), "detector %.1f FPS | infer %.0f ms | result lag %.0f ms",
-                      detector_fps_.load(), overlay.infer_ms, matched_display_ ? 0.0 : lag_ms);
-        std::snprintf(line3, sizeof(line3), "armors %zu | PnP %s | %s", overlay.items.size(),
-                      overlay.calibrated ? "on" : "off (load camera.yaml)",
-                      matched_display_ ? "matched frame" : "live frame");
+        std::snprintf(line2, sizeof(line2), "detector %.1f FPS | infer %.0f ms (%s)",
+                      detector_fps_.load(), overlay.infer_ms, overlay.used_roi ? "ROI" : "FULL");
+        std::snprintf(line3, sizeof(line3), "armors %zu | track %s | PnP %s (det gap %.0f ms)",
+                      live_items.size(),
+                      !enable_flow_ ? "off" : (coasting && !live_items.empty() ? "LK-hold" : "LK-sync"),
+                      overlay.calibrated ? "on" : "off",
+                      raw_lag_ms);
         draw_hud(canvas, {line1, line2, line3});
+
         if (show_) {
           cv::imshow(kWindow, canvas);
         }
-        if (publish) {
+        if (publish && (new_frame || new_det)) {
           auto msg = std::make_unique<Image>();
           msg->header = frame_msg->header;
           msg->width = canvas.cols;
@@ -640,10 +928,11 @@ private:
           debug_->publish(std::move(msg));
         }
         shown_stamp = frame_stamp;
-        ++shown;
+        last_draw = Clock::now();
+        shown += new_frame;
       }
       if (show_) {
-        const int key = cv::waitKey(5);
+        const int key = cv::waitKey(3);
         if (key == 27 || key == 'q') {
           RCLCPP_INFO(get_logger(), "Window closed by user");
           rclcpp::shutdown();
@@ -659,13 +948,22 @@ private:
   }
 
   std::unique_ptr<Yolo> yolo_;
+  std::unique_ptr<Yolo> roi_yolo_;
+  float threshold_ = 0.42f;
+  float low_threshold_ = 0.20f;
+  size_t roi_streak_ = 0;
+  std::vector<TrackState> tracks_;
+
   double width_, height_, max_error_;
   double small_width_, small_height_, large_width_, large_height_;
   std::set<int> large_classes_;
   bool show_ = true;
   bool matched_display_ = false;
+  bool enable_flow_ = true;
   int display_width_ = 960;
   double overlay_timeout_ms_ = 1500;
+  double coast_hold_ms_ = 240;
+
   cv::Vec3d axis_{};
   std::optional<cv::Vec3d> zero_;
   AngleFilter filter_;
@@ -681,6 +979,7 @@ private:
   std::map<int64_t, Info::ConstSharedPtr> info_;
   std::mutex view_mutex_;
   Image::ConstSharedPtr view_frame_;
+  std::deque<GrayFrame> gray_ring_;
   Overlay overlay_;
   std::thread worker_;
   std::thread display_;
@@ -702,7 +1001,7 @@ int check_video(const std::string &model_path, const std::string &video_path, bo
   while ((view || frames < 30)) {
     if (!video.read(frame)) {
       if (!view || frames == 0) break;
-      video.set(cv::CAP_PROP_POS_FRAMES, 0);  // loop the sample for the viewer
+      video.set(cv::CAP_PROP_POS_FRAMES, 0);
       continue;
     }
     const auto start = Clock::now();
@@ -717,7 +1016,7 @@ int check_video(const std::string &model_path, const std::string &video_path, bo
       cv::resize(frame, canvas, {}, scale, scale, cv::INTER_AREA);
       std::vector<Drawn> items;
       for (const auto &d : result) items.push_back(to_drawn(d));
-      draw_items(canvas, items, scale, false);
+      draw_items(canvas, items, scale);
       char line[128];
       std::snprintf(line, sizeof(line), "sample video | infer %.0f ms | armors %zu", ms, result.size());
       draw_hud(canvas, {line, "press q / ESC to quit"});
@@ -729,6 +1028,7 @@ int check_video(const std::string &model_path, const std::string &video_path, bo
   if (!frames) throw std::runtime_error("Sample video contains no readable frame");
   std::cout << "frames=" << frames << " detections=" << detections
             << " mean_inference_ms=" << elapsed * 1000 / frames
+            << " input=" << model.input_width() << "x" << model.input_height()
             << " threads=" << default_threads() << '\n';
   return 0;
 }
